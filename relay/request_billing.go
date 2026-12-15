@@ -2,9 +2,7 @@ package relay
 
 import (
 	"errors"
-	"fmt"
 	"net/http"
-	"strings"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
@@ -15,7 +13,6 @@ import (
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
-	"github.com/QuantumNous/new-api/setting"
 	"github.com/QuantumNous/new-api/setting/model_setting"
 	"github.com/gin-gonic/gin"
 	"github.com/samber/lo"
@@ -29,9 +26,8 @@ func PrepareRequestBilling(c *gin.Context, info *relaycommon.RelayInfo) *types.N
 	if apiErr != nil {
 		return apiErr
 	}
-	needSensitiveCheck := setting.ShouldCheckPromptSensitive()
 	meta := &types.TokenCountMeta{TokenType: types.TokenTypeTokenizer}
-	if billingRequest != nil && (needSensitiveCheck || constant.CountToken) {
+	if billingRequest != nil && constant.CountToken {
 		meta = billingRequest.GetTokenCountMeta()
 	} else {
 		// Avoid building CombineText when only the pricing quantities are needed.
@@ -44,15 +40,6 @@ func PrepareRequestBilling(c *gin.Context, info *relaycommon.RelayInfo) *types.N
 			meta.MaxTokens = int(lo.FromPtr(request.MaxTokens))
 		case *dto.ImageRequest:
 			meta = request.GetTokenCountMeta()
-		}
-	}
-
-	if needSensitiveCheck && meta != nil {
-		if contains, words := service.CheckSensitiveText(meta.CombineText); contains {
-			service.RequestPolicy(c).AddEvent(service.PolicyEvent{ErrorCode: string(types.ErrorCodeSensitiveWordsDetected), ErrorSource: "local", Decision: service.PolicyDecision{Action: "stop", Reason: "local_rejection", Source: "global"}, Health: "unchanged"})
-			message := fmt.Sprintf("user sensitive words detected: %s", strings.Join(words, ", "))
-			logger.LogWarn(c, message)
-			return types.NewError(errors.New(message), types.ErrorCodeSensitiveWordsDetected)
 		}
 	}
 
@@ -73,8 +60,7 @@ func PrepareRequestBilling(c *gin.Context, info *relaycommon.RelayInfo) *types.N
 	return service.PreConsumeBilling(c, priceData.QuotaToPreConsume, info)
 }
 
-// prepareResponsesReplayBilling expands local history before sensitive-content
-// checks and prompt reservation. It must not initialize the real ChannelMeta:
+// prepareResponsesReplayBilling expands local history before prompt reservation. It must not initialize the real ChannelMeta:
 // the controller uses a nil ChannelMeta to retain the already selected first
 // channel rather than selecting a retry before the first upstream request.
 func prepareResponsesReplayBilling(c *gin.Context, info *relaycommon.RelayInfo) (dto.Request, *types.NewAPIError) {
