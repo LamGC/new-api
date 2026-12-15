@@ -780,3 +780,16 @@ func extractModelNameFromGeminiPath(path string) string {
 	// 返回模型名部分
 	return path[startIndex : startIndex+colonIndex]
 }
+
+// RelaySession must run before RouteTaskPluginEndpoint, which can select a channel.
+func RelaySession(c *gin.Context) {
+	if err := service.IdentifyRelaySession(c, false); err != nil {
+		if errors.Is(err, model.ErrResponsesReplayNotFound) {
+			abortWithOpenAiMessage(c, http.StatusBadRequest, model.ErrResponsesReplayNotFound.Error())
+		} else {
+			abortWithOpenAiMessage(c, invalidRequestStatus(err), "could not read relay session")
+		}
+		return
+	}
+	c.Next()
+}

@@ -71,6 +71,7 @@ const CONFIGURATION_BLOCKS = {
       'responses_chat_compatibility',
       'responses_local_replay',
       'preserve_history_thinking',
+      'require_session_id',
       'responses_websocket_enabled',
       'ollama_openai_chat',
       'system_prompt',
@@ -178,6 +179,7 @@ export function getChannelConfigurationState(
       values.thinking_to_content ||
       values.responses_via_chat ||
       values.preserve_history_thinking ||
+      values.require_session_id ||
       (values.type !== CHANNEL_TYPE_ADVANCED_CUSTOM &&
         values.pass_through_body_enabled) ||
       ((supportsResponsesWebSocket(values.type) ||

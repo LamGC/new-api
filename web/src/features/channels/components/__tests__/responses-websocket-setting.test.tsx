@@ -52,6 +52,7 @@ function SettingsForm(props: {
   disabled?: boolean
   enabled?: boolean
   bridgeSettings?: boolean
+  multiKey?: boolean
   defaults?: Partial<ChannelFormValues>
   onSave: (value: string) => void
 }) {
@@ -73,6 +74,7 @@ function SettingsForm(props: {
         {props.bridgeSettings ? (
           <ResponsesViaChatSettings
             channelType={props.channelType}
+            multiKey={props.multiKey}
             disabled={props.disabled}
           />
         ) : (
@@ -192,6 +194,7 @@ describe('Responses via Chat settings', () => {
     responses_chat_compatibility: 'legacy' as const,
     responses_local_replay: true,
     preserve_history_thinking: true,
+    require_session_id: true,
   }
 
   test('unchanged channels omit all new opt-in settings', () => {
@@ -266,6 +269,9 @@ describe('Responses via Chat settings', () => {
     expect(bridge).not.toBeChecked()
     expect(legacy).toHaveAttribute('aria-disabled', 'true')
     expect(replay).toHaveAttribute('aria-disabled', 'true')
+    await user.click(
+      screen.getByRole('switch', { name: 'Require a session ID' })
+    )
     await user.click(thinking)
     await user.click(bridge)
     expect(legacy).not.toHaveAttribute('aria-disabled', 'true')
@@ -284,6 +290,7 @@ describe('Responses via Chat settings', () => {
       'preserve_history_thinking',
       true
     )
+    expect(JSON.parse(saved[1])).toHaveProperty('require_session_id', true)
     expect(JSON.parse(saved[1])).not.toHaveProperty('responses_via_chat')
     expect(JSON.parse(saved[1])).not.toHaveProperty('responses_local_replay')
     expect(JSON.parse(saved[1])).not.toHaveProperty(
@@ -291,10 +298,31 @@ describe('Responses via Chat settings', () => {
     )
   })
 
-  test('unsupported channels expose only the independent history switch', () => {
+  test('multi-key channels allow session headers but block local replay', () => {
+    render(
+      <SettingsForm
+        channelType={1}
+        bridgeSettings
+        multiKey
+        defaults={{ responses_via_chat: true }}
+        onSave={() => undefined}
+      />
+    )
+    expect(
+      screen.getByRole('switch', { name: 'Enable local Responses replay' })
+    ).toHaveAttribute('aria-disabled', 'true')
+    expect(
+      screen.getByRole('switch', { name: 'Require a session ID' })
+    ).not.toHaveAttribute('aria-disabled', 'true')
+  })
+
+  test('non-bridge channels expose session and history switches', () => {
     render(
       <SettingsForm channelType={14} bridgeSettings onSave={() => undefined} />
     )
+    expect(
+      screen.getByRole('switch', { name: 'Require a session ID' })
+    ).not.toBeChecked()
     expect(
       screen.queryByRole('switch', { name: 'Enable Responses via Chat' })
     ).not.toBeInTheDocument()

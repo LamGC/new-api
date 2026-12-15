@@ -17,6 +17,13 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
+func bridgeResponseID(c *gin.Context, info *relaycommon.RelayInfo) string {
+	if info.ChannelSetting.ResponsesLocalReplay {
+		return service.NewLocalResponseID()
+	}
+	return helper.GetResponseID(c)
+}
+
 func OaiChatToResponsesHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Response) (*dto.Usage, *types.NewAPIError) {
 	if resp == nil || resp.Body == nil {
 		return nil, types.NewOpenAIError(fmt.Errorf("invalid response"), types.ErrorCodeBadResponse, http.StatusInternalServerError)
@@ -41,7 +48,7 @@ func OaiChatToResponsesHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 	}
 	applyUsagePostProcessing(info, &chatResp.Usage, body)
 	info.ObserveResponseModel(chatResp.Model)
-	if responseID := helper.GetResponseID(c); responseID != "" {
+	if responseID := bridgeResponseID(c, info); responseID != "" {
 		chatResp.Id = responseID
 	}
 	convertResult, err := service.ConvertResponse(c, info, types.RelayFormatOpenAIResponses, &chatResp)
@@ -88,7 +95,7 @@ func OaiChatToResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 	}
 	defer service.CloseResponseBodyGracefully(resp)
 
-	responseID := helper.GetResponseID(c)
+	responseID := bridgeResponseID(c, info)
 	state, err := relayconvert.NewResponseStreamState(types.RelayFormatOpenAI, types.RelayFormatOpenAIResponses, relayconvert.ResponseStreamOptions{
 		ID:                 responseID,
 		Model:              info.UpstreamModelName,

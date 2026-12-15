@@ -23,6 +23,7 @@ import (
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 
 	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
 	"github.com/gorilla/websocket"
 )
 
@@ -63,7 +64,11 @@ func SetupApiRequestHeader(info *common.RelayInfo, c *gin.Context, req *http.Hea
 	}
 }
 
-const clientHeaderPlaceholderPrefix = "{client_header:"
+const (
+	clientHeaderPlaceholderPrefix = "{client_header:"
+	clientSessionPlaceholder      = "{client_session_id}"
+	managedSessionPlaceholder     = "{managed_session_id}"
+)
 
 const (
 	headerPassthroughAllKey        = "*"
@@ -187,6 +192,8 @@ func applyHeaderOverridePlaceholders(template string, c *gin.Context, apiKey str
 // processHeaderOverride applies channel header overrides, with placeholder substitution.
 // Supported placeholders:
 //   - {api_key}: resolved to the channel API key
+//   - {client_session_id}: the validated ID supplied on this request
+//   - {managed_session_id}: a stable, channel-scoped UUID
 //   - {client_header:<name>}: resolved to the incoming request header value
 //
 // Header passthrough rules (keys only; values are ignored):
@@ -204,6 +211,14 @@ func processHeaderOverride(info *common.RelayInfo, c *gin.Context) (map[string]s
 	// Background polling has no client request from which to copy headers.
 	hasClientRequest := !info.IsChannelTest && c != nil && c.Request != nil
 
+	managed := false
+	for name, value := range headerOverrideSource {
+		if !isHeaderPassthroughRuleKey(name) && value == managedSessionPlaceholder {
+			managed = true
+			break
+		}
+	}
+	var probe string
 	passAll := false
 	var passthroughRegex []*regexp.Regexp
 	if hasClientRequest {
@@ -256,6 +271,12 @@ func processHeaderOverride(info *common.RelayInfo, c *gin.Context) (map[string]s
 				}
 			}
 			value := strings.TrimSpace(c.Request.Header.Get(name))
+			if service.IsRelaySessionHeader(name) {
+				if managed {
+					continue
+				}
+				value = service.RelaySessionHeaderValue(c.Request.Header, name)
+			}
 			if value == "" {
 				continue
 			}
@@ -275,6 +296,43 @@ func processHeaderOverride(info *common.RelayInfo, c *gin.Context) (map[string]s
 		str, ok := v.(string)
 		if !ok {
 			return nil, types.NewError(nil, types.ErrorCodeChannelHeaderOverrideInvalid)
+		}
+		// An affinity pass_headers operation copies raw values into the
+		// runtime map. Client data must never be treated as a template.
+		if hasClientRequest && info.UseRuntimeHeadersOverride && service.IsRelaySessionHeader(key) && str == strings.TrimSpace(c.Request.Header.Get(key)) {
+			if !managed && service.RelaySessionHeaderValue(c.Request.Header, key) != "" {
+				headerOverride[key] = str
+			}
+			continue
+		}
+		if str == clientSessionPlaceholder || str == managedSessionPlaceholder {
+			delete(headerOverride, key)
+			value := ""
+			if info.IsChannelTest {
+				if probe == "" {
+					probe = uuid.NewString()
+				}
+				value = probe
+			} else if hasClientRequest && info.ChannelMeta != nil {
+				value = service.RelaySessionID(c, info.ChannelId, str == managedSessionPlaceholder)
+			}
+			if value != "" {
+				headerOverride[key] = value
+			} else if info.ChannelMeta != nil && info.ChannelSetting.RequireSessionID && service.IsRelaySessionRequest(c) {
+				return nil, types.NewErrorWithStatusCode(errors.New("this channel requires a session identifier"), types.ErrorCodeInvalidRequest, http.StatusBadRequest, types.ErrOptionWithSkipRetry())
+			}
+			continue
+		}
+		if strings.Contains(str, clientSessionPlaceholder) || strings.Contains(str, managedSessionPlaceholder) {
+			return nil, types.NewError(errors.New("session placeholder must be the full header value"), types.ErrorCodeChannelHeaderOverrideInvalid)
+		}
+		// Also suppress implicit pass_headers values from the CLI affinity templates.
+		if managed && service.IsRelaySessionHeader(key) {
+			continue
+		}
+		if info.IsChannelTest && strings.EqualFold(str, "{client_header:User-Agent}") {
+			headerOverride[key] = "new-api/channel-test"
+			continue
 		}
 		if !hasClientRequest && strings.HasPrefix(strings.TrimSpace(str), clientHeaderPlaceholderPrefix) {
 			continue

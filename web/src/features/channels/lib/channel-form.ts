@@ -276,6 +276,7 @@ export const channelFormSchema = z
     responses_chat_compatibility: z.enum(['', 'legacy']).optional(),
     responses_local_replay: z.boolean().optional(),
     preserve_history_thinking: z.boolean().optional(),
+    require_session_id: z.boolean().optional(),
     responses_websocket_enabled: z.boolean().optional(),
     system_prompt: z.string().optional(),
     system_prompt_override: z.boolean().optional(),
@@ -512,6 +513,7 @@ export const CHANNEL_FORM_DEFAULT_VALUES: ChannelFormValues = {
   responses_chat_compatibility: '' as '' | 'legacy',
   responses_local_replay: false,
   preserve_history_thinking: false,
+  require_session_id: false,
   responses_websocket_enabled: false,
   system_prompt: '',
   system_prompt_override: false,
@@ -568,6 +570,7 @@ export function transformChannelToFormDefaults(
     responses_chat_compatibility: '' as '' | 'legacy',
     responses_local_replay: false,
     preserve_history_thinking: false,
+    require_session_id: false,
     responses_websocket_enabled: false,
     system_prompt: '',
     system_prompt_override: false,
@@ -600,6 +603,7 @@ export function transformChannelToFormDefaults(
           parsed.responses_chat_compatibility === 'legacy' ? 'legacy' : '',
         responses_local_replay: parsed.responses_local_replay === true,
         preserve_history_thinking: parsed.preserve_history_thinking === true,
+        require_session_id: parsed.require_session_id === true,
         responses_websocket_enabled:
           parsed.responses_websocket_enabled === true,
         system_prompt: parsed.system_prompt || '',
@@ -781,6 +785,9 @@ export function buildSettingJSON(formData: ChannelFormValues): string {
   }
   if (formData.preserve_history_thinking === true) {
     settingObj.preserve_history_thinking = true
+  }
+  if (formData.require_session_id === true) {
+    settingObj.require_session_id = true
   }
 
   const protocol = normalizeHttpProtocol(formData.http_protocol)

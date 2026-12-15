@@ -5,7 +5,7 @@ on:
     branches: [main-fork]
     types: [opened, synchronize, reopened]
   push:
-    branches: [integrate/responses-via-chat-20261012]
+    branches: ['integrate/**']
 
 permissions:
   contents: read
@@ -54,12 +54,13 @@ jobs:
             go.sum
             relaykit/go.sum
             tokenkit/go.sum
+            pluginkit/go.sum
       - name: Replay persistence and migration contracts
         run: go test -v ./service -run '^TestResponsesReplay$' -count=1
       - name: Release log export database contracts
         run: go test -v ./controller -run 'TestLogExportDatabaseMatrix|TestLogExportRules|TestAcquireLogExportLock' -count=1
       - name: Bridge and billing contracts
-        run: go test ./relay ./relay/channel/openai ./model -run 'ResponsesViaChat|ResponsesLocalReplayParameter|ResponsesReplayBilling|OaiChatToResponses|ChannelValidateResponses' -count=1
+        run: go test ./relay ./relay/channel ./relay/channel/openai ./model ./service -run 'RelaySession|ResponsesWSAzureDial|ResponsesViaChat|ResponsesLocalReplayParameter|ResponsesReplayBilling|OaiChatToResponses|ChannelValidateResponses' -count=1
       - name: Independent converter build and tests
         working-directory: relaykit
         run: |

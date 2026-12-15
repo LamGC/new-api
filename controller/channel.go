@@ -864,6 +864,10 @@ func AddChannel(c *gin.Context) {
 	inputIndices := make([]int, 0)
 	switch addChannelRequest.Mode {
 	case "multi_to_single":
+		if addChannelRequest.Channel.GetSetting().ResponsesLocalReplay {
+			common.ApiError(c, fmt.Errorf("responses_local_replay requires a single-key channel"))
+			return
+		}
 		addChannelRequest.Channel.ChannelInfo.IsMultiKey = true
 		addChannelRequest.Channel.ChannelInfo.MultiKeyMode = addChannelRequest.MultiKeyMode
 		if addChannelRequest.Channel.Type == constant.ChannelTypeVertexAi && addChannelRequest.Channel.GetOtherSettings().VertexKeyType != dto.VertexKeyTypeAPIKey {
@@ -1263,6 +1267,10 @@ func UpdateChannel(c *gin.Context) {
 	proxyChanged := false
 	_, settingProvided := requestData["setting"]
 	if settingProvided {
+		if originChannel.ChannelInfo.IsMultiKey && channel.GetSetting().ResponsesLocalReplay {
+			common.ApiError(c, fmt.Errorf("responses_local_replay requires a single-key channel"))
+			return
+		}
 		newProxy, _ := service.NormalizeProxyURL(channel.GetSetting().Proxy)
 		normalizedOriginProxy, originProxyErr := service.NormalizeProxyURL(originProxy)
 		proxyChanged = originProxyErr != nil || normalizedOriginProxy != newProxy

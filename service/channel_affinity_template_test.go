@@ -484,3 +484,74 @@ func TestSessionRulesInheritOrOverrideGlobalDefault(t *testing.T) {
 		}
 	}
 }
+
+func TestRelaySessionAffinityAndReplayConstraint(t *testing.T) {
+	db := setupChannelSelectAutoGroupsTest(t)
+	createChannelSelectAutoGroupsChannel(t, db, 11, "default", "test-model")
+	createChannelSelectAutoGroupsChannel(t, db, 12, "default", "test-model")
+	require.NoError(t, db.Model(&model.Channel{}).Where("id = ?", 11).Update("setting", `{"responses_via_chat":true,"responses_local_replay":true}`).Error)
+	model.InitChannelCache()
+	policy := operation_setting.GetChannelAffinitySetting()
+	original := *policy
+	t.Cleanup(func() { *policy = original })
+	policy.Enabled = true
+	policy.Rules = nil
+	newRequest := func(token int) *gin.Context {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+		c.Request.Header.Set("X-OpenCode-Session", "private-session")
+		c.Set("id", 42)
+		c.Set("token_id", token)
+		require.NoError(t, IdentifyRelaySession(c, false))
+		return c
+	}
+	first := newRequest(22)
+	_, found := GetPreferredChannelByAffinity(first, "test-model", "default")
+	require.False(t, found)
+	RecordChannelAffinity(first, 12)
+	t.Cleanup(func() { ClearCurrentChannelAffinityCache(first) })
+	same := newRequest(22)
+	id, ok := GetPreferredChannelByAffinity(same, "test-model", "default")
+	require.True(t, ok)
+	assert.Equal(t, 12, id)
+	for _, other := range []struct {
+		token        int
+		model, group string
+	}{{21, "test-model", "default"}, {22, "other", "default"}, {22, "test-model", "vip"}} {
+		_, found = GetPreferredChannelByAffinity(newRequest(other.token), other.model, other.group)
+		assert.False(t, found)
+	}
+	assert.NotEqual(t, RelaySessionID(first, 12, true), RelaySessionID(newRequest(21), 12, true))
+	admin := &model.LogOther{}
+	AppendChannelAffinityAdminInfo(same, admin)
+	log, err := common.Marshal(admin)
+	require.NoError(t, err)
+	assert.NotContains(t, string(log), "private-session")
+	assert.Contains(t, string(log), "opencode")
+
+	currentRelaySession(same).chain = &model.ResponsesReplayChain{ChannelID: 11, ModelName: "test-model", GroupName: "default", ExpiresAt: time.Now().Add(time.Hour).Unix()}
+	retry := &RetryParam{Ctx: same, TokenGroup: "default"}
+	for _, hit := range []bool{true, false} {
+		if !hit {
+			ClearCurrentChannelAffinityCache(first)
+		}
+		channel, group, selectErr := SelectChannelForRequest(same, "test-model", retry)
+		require.Nil(t, selectErr)
+		assert.Equal(t, 11, channel.Id)
+		assert.Equal(t, "default", group)
+	}
+	retry.ModelName = "test-model"
+	retry.SetRetry(1)
+	channel, _, err := CacheGetRandomSatisfiedChannel(retry)
+	require.NoError(t, err)
+	assert.Equal(t, 11, channel.Id)
+	_, _, denied := SelectChannelForRequest(same, "other", retry)
+	require.NotNil(t, denied)
+	_, _, denied = SelectChannelForRequest(same, "test-model", &RetryParam{Ctx: same, TokenGroup: "vip"})
+	require.NotNil(t, denied)
+	GetChannelConstraints(same).AddPin(dto.ChannelPin{ChannelId: 12, Source: dto.PinSourceToken})
+	_, _, err = CacheGetRandomSatisfiedChannel(retry)
+	assert.ErrorIs(t, err, model.ErrResponsesReplayNotFound)
+	_, _, denied = SelectChannelForRequest(same, "test-model", retry)
+	require.NotNil(t, denied)
+}

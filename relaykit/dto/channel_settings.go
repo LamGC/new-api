@@ -13,6 +13,8 @@ import (
 )
 
 type ChannelSettings struct {
+	// RequireSessionID rejects unresolved session placeholders on conversation requests.
+	RequireSessionID bool `json:"require_session_id,omitempty"`
 	// ResponsesViaChat opts this channel into Responses-to-Chat conversion.
 	ResponsesViaChat bool `json:"responses_via_chat,omitempty"`
 	// ResponsesLocalReplay explicitly enables bounded local response history.

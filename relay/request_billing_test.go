@@ -34,7 +34,7 @@ func TestResponsesReplayBillingIncludesHistoryWithoutChangingFirstChannel(t *tes
 			_ = conn.Close()
 		}
 	})
-	require.NoError(t, db.AutoMigrate(&model.ResponsesReplaySnapshot{}))
+	require.NoError(t, db.AutoMigrate(&model.ResponsesReplayChain{}, &model.ResponsesReplayTurn{}))
 	newContext := func() *gin.Context {
 		c, _ := gin.CreateTestContext(httptest.NewRecorder())
 		c.Request = httptest.NewRequest("POST", "/v1/responses", nil)
@@ -65,7 +65,9 @@ func TestResponsesReplayBillingIncludesHistoryWithoutChangingFirstChannel(t *tes
 	assert.Contains(t, expanded.GetTokenCountMeta().CombineText, "important historical context")
 	assert.Contains(t, expanded.GetTokenCountMeta().CombineText, "previous answer")
 	assert.Contains(t, expanded.GetTokenCountMeta().CombineText, "continue")
-	// Actual conversion expands the original once again, never an already expanded copy.
+	// Outbound conversion must reuse the history used for billing, even if
+	// maintenance removes the database record between these two stages.
+	require.NoError(t, db.Where("response_id = ?", "resp_history").Delete(&model.ResponsesReplayTurn{}).Error)
 	info.InitChannelMeta(c)
 	outbound, err := common.DeepCopy(current)
 	require.NoError(t, err)

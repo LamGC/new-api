@@ -69,6 +69,9 @@ func prepareResponsesReplayBilling(c *gin.Context, info *relaycommon.RelayInfo) 
 		return info.Request, nil
 	}
 	settings, _ := common.GetContextKeyType[dto.ChannelSettings](c, constant.ContextKeyChannelSetting)
+	if err := service.ValidateReplayReference(c, request.PreviousResponseID, settings.ResponsesLocalReplay); err != nil {
+		return nil, types.NewErrorWithStatusCode(err, types.ErrorCodeInvalidRequest, http.StatusBadRequest, types.ErrOptionWithSkipRetry())
+	}
 	if !settings.ResponsesLocalReplay {
 		service.MarkResponsesReplayBilled(c, info, request, false)
 		return request, nil
@@ -85,7 +88,7 @@ func prepareResponsesReplayBilling(c *gin.Context, info *relaycommon.RelayInfo) 
 		return nil, types.NewError(err, types.ErrorCodeInvalidRequest, types.ErrOptionWithSkipRetry())
 	}
 	preparedInfo := &relaycommon.RelayInfo{
-		UserId: info.UserId, TokenId: info.TokenId, OriginModelName: info.OriginModelName,
+		UserId: info.UserId, TokenId: info.TokenId, UsingGroup: info.UsingGroup, OriginModelName: info.OriginModelName,
 		RelayFormat: info.RelayFormat, RelayMode: info.RelayMode, Request: cloned,
 	}
 	preparedInfo.InitChannelMeta(c)

@@ -117,6 +117,15 @@ func (p *RetryParam) ResetRetryNextTry() {
 //	Retry=3: GroupB, priority1 (startRetryIndex=2, priorityRetry=1)
 //	         分组B, 优先级1
 func CacheGetRandomSatisfiedChannel(param *RetryParam) (*model.Channel, string, error) {
+	// HTTP retries enter here directly and must honor the same persisted route
+	// as the distributor, even when the ordinary affinity cache is empty.
+	if s := currentRelaySession(param.Ctx); s != nil && s.chain != nil {
+		channel, group, denied := selectReplayChannel(param.Ctx, s.chain, param.ModelName, param.TokenGroup)
+		if denied != nil {
+			return nil, param.TokenGroup, model.ErrResponsesReplayNotFound
+		}
+		return channel, group, nil
+	}
 	filters := GetChannelConstraints(param.Ctx).Filters
 	affinityRetryOffset := param.Ctx.GetInt(ginKeyChannelAffinityRetryOffset)
 
@@ -302,6 +311,9 @@ type ChannelSelectError struct {
 // filters. The group the channel was chosen from is returned for auto-group
 // callers. The caller still applies SetupContextForSelectedChannel.
 func SelectChannelForRequest(c *gin.Context, modelName string, retry *RetryParam) (*model.Channel, string, *ChannelSelectError) {
+	if s := currentRelaySession(c); s != nil && s.chain != nil {
+		return selectReplayChannel(c, s.chain, modelName, retry.TokenGroup)
+	}
 	constraints := GetChannelConstraints(c)
 	if pin, found, overridden := constraints.ResolvedPin(); found {
 		for _, lost := range overridden {

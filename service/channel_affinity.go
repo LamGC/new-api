@@ -562,7 +562,34 @@ func GetPreferredChannelByAffinity(c *gin.Context, modelName string, usingGroup 
 		userAgent = c.Request.UserAgent()
 	}
 
-	for _, rule := range setting.Rules {
+	rules := setting.Rules
+	hasSession := c != nil && c.GetString(relaySessionKey) != ""
+	if hasSession {
+		// Existing custom rules keep their order and any explicit mode. A scoped
+		// fallback covers providers without a configured session rule.
+		rules = append(rules[:len(rules):len(rules)], operation_setting.ChannelAffinityRule{
+			Name: "relay session", ModelRegex: []string{".+"},
+			KeySources: []operation_setting.ChannelAffinityKeySource{{Type: "context_string", Key: relaySessionKey}},
+			TTLSeconds: 86400, SessionMode: "inherit", IncludeUsingGroup: true, IncludeModelName: true, IncludeRuleName: true,
+		})
+	}
+	for _, rule := range rules {
+		if hasSession && len(rule.KeySources) == 1 && rule.KeySources[0].Type == "gjson" && rule.ValueRegex == "" &&
+			((rule.Name == "codex cli trace" && rule.KeySources[0].Path == "prompt_cache_key") ||
+				(rule.Name == "claude cli trace" && rule.KeySources[0].Path == "metadata.user_id")) {
+			// Retain the bundled CLI passthrough operations while avoiding a shared
+			// prompt cache key or an entire metadata object as the identity.
+			rule.KeySources = []operation_setting.ChannelAffinityKeySource{{Type: "context_string", Key: relaySessionKey}}
+			rule.IncludeModelName = true
+			rule.IncludeUsingGroup = true
+			if rule.TTLSeconds == 0 {
+				rule.TTLSeconds = 86400
+			}
+			if rule.SessionMode == "" {
+				rule.SessionMode = "inherit"
+			}
+		}
+
 		if !matchAnyRegexCached(rule.ModelRegex, modelName) {
 			continue
 		}
@@ -711,6 +738,9 @@ func MarkChannelAffinityUsed(c *gin.Context, selectedGroup string, channelID int
 func AppendChannelAffinityAdminInfo(c *gin.Context, other *model.LogOther) {
 	if c == nil || other == nil {
 		return
+	}
+	if s := currentRelaySession(c); s != nil {
+		other.SetAdmin("relay_session", map[string]any{"client": s.client, "source": s.source, "fingerprint": s.key[:min(12, len(s.key))], "replay": s.chain != nil})
 	}
 	anyInfo, ok := c.Get(ginKeyChannelAffinityLogInfo)
 	if !ok || anyInfo == nil {

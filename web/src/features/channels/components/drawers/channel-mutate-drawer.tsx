@@ -237,8 +237,8 @@ import {
   type ModelMappingDraftRequest,
 } from '../model-mapping-editor'
 import { ModelRedirectPanel } from '../model-redirect-panel'
-import { ResponsesViaChatSettings } from '../responses-via-chat-settings'
 import { PluginChannelRoutes } from '../plugin-channel-routes'
+import { ResponsesViaChatSettings } from '../responses-via-chat-settings'
 import { ResponsesWebSocketSetting } from '../responses-websocket-setting'
 import { UpstreamModelSelection } from '../upstream-model-selection'
 import {
@@ -347,6 +347,7 @@ const SENSITIVE_FORM_FIELDS = [
   'responses_chat_compatibility',
   'responses_local_replay',
   'preserve_history_thinking',
+  'require_session_id',
   'responses_websocket_enabled',
   'system_prompt',
   'system_prompt_override',
@@ -3060,6 +3061,20 @@ export function ChannelMutateDrawer({
                   {'{client_header:NAME}'}
                 </code>{' '}
                 — {t('Client header value')}
+                <br />
+                <code className='bg-muted rounded px-1 py-0.5'>
+                  {'{client_session_id}'}
+                </code>{' '}
+                — {t('Detected client session ID')}
+                <br />
+                <code className='bg-muted rounded px-1 py-0.5'>
+                  {'{managed_session_id}'}
+                </code>{' '}
+                — {t('Stable session ID scoped to this channel')}
+                <br />
+                {t(
+                  'Use either placeholder as the entire header value. Missing IDs are omitted by default.'
+                )}
               </FormDescription>
               <FormMessage />
             </FormItem>
@@ -5051,6 +5066,9 @@ export function ChannelMutateDrawer({
                 />
                 <ResponsesViaChatSettings
                   channelType={currentType}
+                  multiKey={
+                    isMultiKeyChannel || multiKeyMode === 'multi_to_single'
+                  }
                   disabled={sensitiveLocked || isSubmitting}
                 />
                 {formatFields}

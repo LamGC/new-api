@@ -122,6 +122,7 @@ export interface ChannelSettings {
   responses_chat_compatibility?: '' | 'legacy'
   responses_local_replay?: boolean
   preserve_history_thinking?: boolean
+  require_session_id?: boolean
   responses_websocket_enabled?: boolean
   system_prompt?: string
   system_prompt_override?: boolean

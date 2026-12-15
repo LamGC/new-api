@@ -10,21 +10,23 @@ import (
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/model"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/gin-gonic/gin"
 )
 
-// Replay is an explicit channel opt-in: immutable full snapshots, at most 32
-// turns and 1 MiB of canonical input/output JSON, retained for 24 hours.
-// Previous top-level instructions are intentionally never inherited. Legacy
-// conversation_responses are not read: they lack token/provider provenance.
+// Replay is an explicit per-channel opt-in. The v1 snapshots and legacy
+// conversation_responses lack the routing/session provenance for this format.
 const responsesReplayContextKey = "new-api.responses-local-replay"
 const responsesReplayBilledKey = "new-api.responses-local-replay-billed"
-const responsesReplayMaxBytes = 1024 * 1024
-const responsesReplayMaxDepth = 32
+const responsesReplayMaxBytes = 8 << 20
 const responsesReplayTTL = 24 * time.Hour
+
+func responsesReplayMaxDepth() int {
+	return min(512, max(1, common.GetEnvOrDefault("RESPONSES_REPLAY_MAX_DEPTH", 512)))
+}
 
 type responsesReplayClientError string
 
@@ -36,10 +38,10 @@ func IsResponsesReplayClientError(err error) bool {
 }
 
 type responsesReplayContext struct {
-	input json.RawMessage
-	scope string
-	depth int
-	store bool
+	chain    model.ResponsesReplayChain
+	turn     model.ResponsesReplayTurn
+	expanded json.RawMessage
+	store    bool
 }
 
 // MarkResponsesReplayBilled pins replay-enabled billing preparation to its exact
@@ -54,10 +56,16 @@ func MarkResponsesReplayBilled(c *gin.Context, info *relaycommon.RelayInfo, requ
 }
 
 func responsesReplayScope(info *relaycommon.RelayInfo) string {
-	// Hash routing identity, never credentials. A channel/model/provider change
-	// cannot silently continue a conversation on an incompatible route.
+	// Bind to the upstream account without persisting its key. Changing the
+	// channel credential invalidates the old route even if its ID is reused.
 	value := fmt.Sprintf("%d\x00%d\x00%d\x00%d\x00%s\x00%s\x00%s\x00%s\x00%s", info.ChannelId, info.ChannelType, info.ChannelCreateTime, info.ApiType, info.ChannelBaseUrl, info.ApiVersion, info.Organization, info.OriginModelName, info.UpstreamModelName)
-	return fmt.Sprintf("%x", sha256.Sum256([]byte(value)))
+	return fmt.Sprintf("%x", sha256.Sum256([]byte(value+"\x00"+common.GenerateHMAC("replay-account/v1\x00"+info.ApiKey))))
+}
+
+func replayMatches(chain *model.ResponsesReplayChain, info *relaycommon.RelayInfo, group, scope string) bool {
+	return chain.UserID == info.UserId && chain.TokenID == info.TokenId &&
+		chain.Route == scope && chain.GroupName == group &&
+		(chain.ID == 0 || chain.ExpiresAt > time.Now().Unix())
 }
 
 func responsesReplayInput(raw json.RawMessage) ([]json.RawMessage, error) {
@@ -113,8 +121,8 @@ func responsesReplayStoredInput(items []json.RawMessage) (json.RawMessage, error
 // PrepareResponsesReplay expands only canonical input and saved output before
 // protocol conversion. It never imports instructions from a previous request.
 func PrepareResponsesReplay(c *gin.Context, info *relaycommon.RelayInfo, request *dto.OpenAIResponsesRequest, enabled bool) (*dto.OpenAIResponsesRequest, error) {
-	c.Set(responsesReplayContextKey, (*responsesReplayContext)(nil))
 	if !enabled {
+		c.Set(responsesReplayContextKey, (*responsesReplayContext)(nil))
 		return request, nil
 	}
 	if request == nil {
@@ -123,73 +131,111 @@ func PrepareResponsesReplay(c *gin.Context, info *relaycommon.RelayInfo, request
 	if info == nil || info.ChannelMeta == nil || info.UserId <= 0 || info.TokenId <= 0 {
 		return nil, responsesReplayClientError("local responses replay requires an authenticated user and API token")
 	}
-	raw, err := common.Marshal(request)
-	if err != nil {
-		return nil, err
+	if info.ChannelIsMultiKey {
+		return nil, responsesReplayClientError("local responses replay requires a single-key channel")
 	}
-	var cloned dto.OpenAIResponsesRequest
-	if err := common.Unmarshal(raw, &cloned); err != nil {
-		return nil, err
+	scope := responsesReplayScope(info)
+	group := info.UsingGroup
+	if auto := common.GetContextKeyString(c, constant.ContextKeyAutoGroup); auto != "" {
+		group = auto
 	}
-	store := true
-	if len(cloned.Store) != 0 {
-		if bytes.Equal(bytes.TrimSpace(cloned.Store), []byte("null")) || common.Unmarshal(cloned.Store, &store) != nil {
-			return nil, responsesReplayClientError("store must be a boolean")
+	if value, exists := c.Get(responsesReplayBilledKey); exists {
+		marker, ok := value.([2]string)
+		if !ok || marker != [2]string{scope, request.PreviousResponseID} {
+			return nil, model.ErrResponsesReplayNotFound
 		}
+		value, _ := c.Get(responsesReplayContextKey)
+		cached, _ := value.(*responsesReplayContext)
+		if cached == nil || !replayMatches(&cached.chain, info, group, scope) {
+			return nil, model.ErrResponsesReplayNotFound
+		}
+		cloned := *request
+		cloned.Input = cached.expanded
+		cloned.PreviousResponseID = ""
+		return &cloned, nil
+	}
+	c.Set(responsesReplayContextKey, (*responsesReplayContext)(nil))
+	cloned := *request
+	store := true
+	if len(cloned.Store) != 0 && (bytes.Equal(bytes.TrimSpace(cloned.Store), []byte("null")) || common.Unmarshal(cloned.Store, &store) != nil) {
+		return nil, responsesReplayClientError("store must be a boolean")
 	}
 	current, err := responsesReplayInput(cloned.Input)
 	if err != nil {
 		return nil, err
 	}
-	scope := responsesReplayScope(info)
-	if value, exists := c.Get(responsesReplayBilledKey); exists && cloned.PreviousResponseID != "" {
-		marker, ok := value.([2]string)
-		if !ok || marker != [2]string{scope, cloned.PreviousResponseID} {
-			return nil, model.ErrResponsesReplayNotFound
-		}
+	savedInput, err := responsesReplayStoredInput(current)
+	if err != nil {
+		return nil, err
 	}
-	depth := 1
+	turn := model.ResponsesReplayTurn{Depth: 1, Ancestors: "[]", Input: model.ReplayText(savedInput), PathBytes: len(savedInput)}
+	s := currentRelaySession(c)
+	chain := model.ResponsesReplayChain{UserID: info.UserId, TokenID: info.TokenId, Route: scope, ChannelID: info.ChannelId, GroupName: group, ModelName: info.OriginModelName}
+	if s != nil {
+		chain.SessionKey = s.key
+	}
 	if cloned.PreviousResponseID != "" {
-		previous, err := model.FindResponsesReplay(c.Request.Context(), cloned.PreviousResponseID, info.UserId, info.TokenId, scope, time.Now().Unix())
-		if err != nil {
+		var previous *model.ResponsesReplayChain
+		var parent *model.ResponsesReplayTurn
+		if s != nil && s.chain != nil && s.previousID == cloned.PreviousResponseID {
+			previous, parent = s.chain, s.parent
+		} else {
+			previous, parent, err = model.FindResponsesReplay(c.Request.Context(), cloned.PreviousResponseID, info.UserId, info.TokenId, time.Now().Unix())
 			if errors.Is(err, model.ErrResponsesReplayNotFound) {
 				return nil, err
 			}
-			return nil, errors.New("local responses replay storage could not be read")
+			if err != nil {
+				return nil, errors.New("local responses replay storage could not be read")
+			}
 		}
-		if previous.Version != 1 || previous.Status != "completed" || previous.Depth < 1 {
+		if !replayMatches(previous, info, group, scope) || (chain.SessionKey != "" && previous.SessionKey != chain.SessionKey) {
 			return nil, model.ErrResponsesReplayNotFound
 		}
-		if len(previous.Input)+len(previous.Output) > responsesReplayMaxBytes {
-			return nil, errors.New("local responses replay snapshot is invalid")
+		chain = *previous
+		turn.Depth = parent.Depth + 1
+		turn.ParentID = parent.ID
+		turn.PathBytes += parent.PathBytes
+		limit := responsesReplayMaxDepth()
+		if turn.Depth > limit {
+			return nil, responsesReplayClientError(fmt.Sprintf("local responses replay exceeds %d turns, compact history or start a new response", limit))
 		}
-		depth = previous.Depth + 1
-		if depth > responsesReplayMaxDepth {
-			return nil, responsesReplayClientError("local responses replay exceeds 32 turns; start a new response")
+		if turn.PathBytes > responsesReplayMaxBytes {
+			return nil, responsesReplayClientError("local responses replay exceeds 8 MiB, compact history or start a new response")
 		}
-		var history, output []json.RawMessage
-		if err := common.UnmarshalJsonStr(string(previous.Input), &history); err != nil {
-			return nil, errors.New("local responses replay snapshot is invalid")
+		history, path, err := model.LoadResponsesReplay(c.Request.Context(), parent, limit, responsesReplayMaxBytes)
+		if err != nil {
+			return nil, err
 		}
-		if err := common.UnmarshalJsonStr(string(previous.Output), &output); err != nil {
-			return nil, errors.New("local responses replay snapshot is invalid")
+		turn.Ancestors = path
+		items := make([]json.RawMessage, 0, len(history)*2+len(current))
+		for _, row := range history {
+			for _, raw := range []model.ReplayText{row.Input, row.Output} {
+				var parts []json.RawMessage
+				if err := common.UnmarshalJsonStr(string(raw), &parts); err != nil {
+					return nil, errors.New("local responses replay history is invalid")
+				}
+				items = append(items, parts...)
+			}
 		}
-		current = append(append(history, output...), current...)
+		current = append(items, current...)
 		cloned.PreviousResponseID = ""
 	}
 	cloned.Input, err = common.Marshal(current)
 	if err != nil {
 		return nil, err
 	}
-	if len(cloned.Input) > responsesReplayMaxBytes {
-		return nil, responsesReplayClientError("local responses replay exceeds 1 MiB; start a new response")
+	if turn.PathBytes > responsesReplayMaxBytes || len(cloned.Input) > responsesReplayMaxBytes {
+		return nil, responsesReplayClientError("local responses replay exceeds 8 MiB, compact history or start a new response")
 	}
-	// Store only canonical history, without current tool definitions.
-	savedInput, err := responsesReplayStoredInput(current)
-	if err != nil {
-		return nil, err
+	if chain.SessionKey == "" && store {
+		chain.SessionKey = common.GenerateHMAC("replay-chain/v1\x00" + common.GetUUID())
+		if s != nil {
+			s.key = chain.SessionKey
+			s.source = "local_chain"
+			c.Set(relaySessionKey, s.key)
+		}
 	}
-	c.Set(responsesReplayContextKey, &responsesReplayContext{input: savedInput, scope: scope, depth: depth, store: store})
+	c.Set(responsesReplayContextKey, &responsesReplayContext{chain: chain, turn: turn, expanded: cloned.Input, store: store})
 	return &cloned, nil
 }
 
@@ -226,12 +272,19 @@ func PersistResponsesReplay(c *gin.Context, info *relaycommon.RelayInfo, respons
 	if output, err = responsesReplayStoredInput(outputItems); err != nil {
 		return errors.New("local responses replay cannot store unsupported output credential fields")
 	}
-	if len(replay.input)+len(output) > responsesReplayMaxBytes {
-		return errors.New("local responses replay exceeds 1 MiB")
+	if replay.turn.PathBytes+len(output) > responsesReplayMaxBytes {
+		return errors.New("local responses replay exceeds 8 MiB")
 	}
-	now := time.Now().Unix()
-	snapshot := &model.ResponsesReplaySnapshot{ResponseID: response.ID, UserID: info.UserId, TokenID: info.TokenId, Route: replay.scope, Version: 1, Depth: replay.depth, Input: model.ReplayText(replay.input), Output: model.ReplayText(output), Status: status, CreatedAt: now, ExpiresAt: now + int64(responsesReplayTTL/time.Second)}
-	if err := model.InsertResponsesReplay(c.Request.Context(), snapshot); err != nil {
+	if replay.chain.Route != responsesReplayScope(info) {
+		return model.ErrResponsesReplayNotFound
+	}
+	chain, turn := replay.chain, replay.turn
+	turn.Output = model.ReplayText(output)
+	turn.PathBytes += len(output)
+	turn.ResponseID = response.ID
+	turn.CreatedAt = time.Now().Unix()
+	chain.ExpiresAt = turn.CreatedAt + int64(responsesReplayTTL/time.Second)
+	if err := model.InsertResponsesReplay(c.Request.Context(), &chain, &turn); err != nil {
 		return errors.New("local responses replay storage could not be written")
 	}
 	response.Store = true

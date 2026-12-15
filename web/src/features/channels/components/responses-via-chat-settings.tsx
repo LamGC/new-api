@@ -33,20 +33,31 @@ import type { ChannelFormValues } from '../lib/channel-form'
 
 export function ResponsesViaChatSettings(props: {
   channelType: number
+  multiKey?: boolean
   disabled?: boolean
 }) {
   const { t } = useTranslation()
   const form = useFormContext<ChannelFormValues>()
-  const [bridge, passthrough, websocket] = useWatch({
+  const [bridge, passthrough, websocket, replay] = useWatch({
     control: form.control,
     name: [
       'responses_via_chat',
       'pass_through_body_enabled',
       'responses_websocket_enabled',
+      'responses_local_replay',
     ],
   })
   const supported = [1, 3, 43].includes(props.channelType)
   const settings = [
+    {
+      name: 'require_session_id' as const,
+      label: t('Require a session ID'),
+      description: t(
+        'Reject conversation requests when a session placeholder in Request Header Override cannot be resolved.'
+      ),
+      disabled: props.disabled,
+      visible: true,
+    },
     {
       name: 'responses_via_chat' as const,
       label: t('Enable Responses via Chat'),
@@ -69,10 +80,12 @@ export function ResponsesViaChatSettings(props: {
     {
       name: 'responses_local_replay' as const,
       label: t('Enable local Responses replay'),
-      description: t(
-        'Opt in to storing conversation content on this gateway for previous_response_id replay. Disabled by default.'
-      ),
-      disabled: props.disabled || !bridge,
+      description: props.multiKey
+        ? t('Local replay requires a channel with a single API key.')
+        : t(
+            'Opt in to storing conversation content on this gateway for previous_response_id replay. Disabled by default.'
+          ),
+      disabled: props.disabled || !bridge || (props.multiKey && !replay),
       visible: supported || bridge,
     },
     {

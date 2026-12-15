@@ -229,10 +229,16 @@ func TestResponsesWSAzureDialUsesAzureResponsesURLAndAPIKey(t *testing.T) {
 			}
 			c, _ := gin.CreateTestContext(httptest.NewRecorder())
 			c.Request = httptest.NewRequest(http.MethodGet, "/v1/responses", nil)
+			c.Set("id", 1)
+			c.Set("token_id", 2)
+			c.Request.Header.Set("Session-id", "handshake")
+			require.NoError(t, service.IdentifyRelaySession(c, true))
 			info := &relaycommon.RelayInfo{
 				RelayMode:      relayconstant.RelayModeResponses,
 				RequestURLPath: "/v1/responses",
 				ChannelMeta: &relaycommon.ChannelMeta{
+					ChannelId:            7,
+					HeadersOverride:      map[string]any{"x-opencode-session": "{managed_session_id}"},
 					ChannelType:          constant.ChannelTypeAzure,
 					ChannelBaseUrl:       baseURL,
 					ApiType:              constant.APITypeOpenAI,
@@ -252,6 +258,8 @@ func TestResponsesWSAzureDialUsesAzureResponsesURLAndAPIKey(t *testing.T) {
 			assert.Equal(t, strings.TrimPrefix(baseURL, server.URL)+tc.wantPath, r.URL.Path)
 			assert.Equal(t, tc.wantAPIVersion, r.URL.Query().Get("api-version"))
 			assert.Equal(t, "azure-key", r.Header.Get("api-key"))
+			assert.NotEmpty(t, r.Header.Get("X-OpenCode-Session"))
+			assert.Equal(t, service.RelaySessionID(c, 7, true), r.Header.Get("X-OpenCode-Session"))
 			assert.Empty(t, r.Header.Get("Authorization"))
 		})
 	}

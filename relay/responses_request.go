@@ -1,6 +1,7 @@
 package relay
 
 import (
+	"bytes"
 	"fmt"
 	"io"
 	"net/http"
@@ -14,6 +15,7 @@ import (
 	"github.com/QuantumNous/new-api/relay/requestplugin"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
+	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/model_setting"
 	"github.com/gin-gonic/gin"
 )
@@ -24,6 +26,9 @@ import (
 // The returned adaptor retains route/conversion state for DoRequest/DoResponse.
 func PrepareResponsesRequest(c *gin.Context, info *relaycommon.RelayInfo, req *dto.OpenAIResponsesRequest) (relaychannel.Adaptor, common.ReplayableBody, io.Closer, *types.NewAPIError) {
 	info.InitChannelMeta(c)
+	if err := service.ValidateReplayReference(c, req.PreviousResponseID, info.ChannelSetting.ResponsesLocalReplay); err != nil {
+		return nil, nil, nil, types.NewErrorWithStatusCode(err, types.ErrorCodeInvalidRequest, http.StatusBadRequest, types.ErrOptionWithSkipRetry())
+	}
 	if err := info.ChannelSetting.ValidateResponsesViaChat(common.SupportsResponsesViaChat(info.ChannelType)); err != nil {
 		return nil, nil, nil, types.NewErrorWithStatusCode(err, types.ErrorCodeInvalidRequest, http.StatusBadRequest, types.ErrOptionWithSkipRetry())
 	}
@@ -84,7 +89,10 @@ func PrepareResponsesRequest(c *gin.Context, info *relaycommon.RelayInfo, req *d
 	if err != nil {
 		return nil, nil, nil, types.NewError(err, types.ErrorCodeConvertRequestFailed, types.ErrOptionWithSkipRetry())
 	}
-	beforeOverrides := jsonData
+	var beforeOverrides []byte
+	if info.ChannelSetting.ResponsesLocalReplay {
+		beforeOverrides = bytes.Clone(jsonData)
+	}
 	jsonData, apiErr := requestplugin.Outbound(c, info, jsonData)
 	if apiErr != nil {
 		return nil, nil, nil, apiErr
@@ -112,7 +120,9 @@ func PrepareResponsesRequest(c *gin.Context, info *relaycommon.RelayInfo, req *d
 		return nil, nil, nil, apiErr
 	}
 
-	logger.LogDebug(c, "requestBody: %s", jsonData)
+	if !info.ChannelSetting.ResponsesLocalReplay {
+		logger.LogDebug(c, "requestBody: %s", jsonData)
+	}
 	body, closer, err := relaycommon.NewOutboundJSONBody(jsonData)
 	if err != nil {
 		return nil, nil, nil, types.NewError(err, types.ErrorCodeConvertRequestFailed, types.ErrOptionWithSkipRetry())

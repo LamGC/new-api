@@ -10,14 +10,18 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/model"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
+	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/model_setting"
 	"github.com/gin-gonic/gin"
+	"github.com/glebarez/sqlite"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
 )
 
 func TestResponsesViaChatPreservesChannelAndClient(t *testing.T) {
@@ -294,5 +298,103 @@ func TestResponsesLocalReplayParameterOverrides(t *testing.T) {
 				assert.Nil(t, closer)
 			}
 		})
+	}
+}
+
+func TestResponsesViaChatLocalSessionRoundTrip(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open("file:replay-bridge?mode=memory&cache=shared"), &gorm.Config{})
+	require.NoError(t, err)
+	previousDB, previousTimeout := model.DB, constant.StreamingTimeout
+	model.DB, constant.StreamingTimeout = db, 30
+	t.Cleanup(func() {
+		model.DB, constant.StreamingTimeout = previousDB, previousTimeout
+		sql, err := db.DB()
+		require.NoError(t, err)
+		require.NoError(t, sql.Close())
+	})
+	require.NoError(t, db.AutoMigrate(&model.ResponsesReplayChain{}, &model.ResponsesReplayTurn{}))
+	type observed struct {
+		session string
+		body    dto.GeneralOpenAIRequest
+	}
+	calls := make(chan observed, 2)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var chat dto.GeneralOpenAIRequest
+		assert.NoError(t, common.DecodeJson(r.Body, &chat))
+		calls <- observed{r.Header.Get("X-OpenCode-Session"), chat}
+		if chat.IsStream(nil) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = io.WriteString(w, "data: "+`{"model":"test","choices":[{"index":0,"delta":{"role":"assistant","content":"second answer"},"finish_reason":null}]}`+"\n\ndata: "+`{"model":"test","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":12,"completion_tokens":2,"total_tokens":14}}`+"\n\ndata: [DONE]\n\n")
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"id":"upstream","model":"test","choices":[{"index":0,"message":{"role":"assistant","content":"first answer"},"finish_reason":"stop"}],"usage":{"prompt_tokens":6,"completion_tokens":2,"total_tokens":8}}`)
+	}))
+	defer upstream.Close()
+	turn := func(parent string, stream bool) (observed, string) {
+		request := &dto.OpenAIResponsesRequest{Model: "test", Input: []byte(`"second question"`), PreviousResponseID: parent, Stream: common.GetPointer(stream)}
+		if parent == "" {
+			request.Input = []byte(`"first question"`)
+			request.Instructions = []byte(`"first turn only"`)
+		}
+		raw, err := common.Marshal(request)
+		require.NoError(t, err)
+		recorder := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(recorder)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(string(raw)))
+		defer common.CleanupBodyStorage(c)
+		c.Request.Header.Set("Content-Type", "application/json")
+		if parent == "" {
+			c.Request.Header.Set("Session_id", "thread-1")
+		}
+		c.Set("id", 3)
+		c.Set("token_id", 4)
+		require.NoError(t, service.IdentifyRelaySession(c, false))
+		common.SetContextKey(c, constant.ContextKeyChannelType, constant.ChannelTypeOpenAI)
+		common.SetContextKey(c, constant.ContextKeyChannelBaseUrl, upstream.URL)
+		common.SetContextKey(c, constant.ContextKeyChannelId, 7)
+		common.SetContextKey(c, constant.ContextKeyOriginalModel, "test")
+		common.SetContextKey(c, constant.ContextKeyChannelKey, "one-account")
+		common.SetContextKey(c, constant.ContextKeyChannelSetting, dto.ChannelSettings{ResponsesViaChat: true, ResponsesLocalReplay: true, RequireSessionID: true})
+		common.SetContextKey(c, constant.ContextKeyChannelHeaderOverride, map[string]any{"X-OpenCode-Session": "{managed_session_id}"})
+		info := relaycommon.GenRelayInfoResponses(c, request)
+		billed, apiErr := prepareResponsesReplayBilling(c, info)
+		require.Nil(t, apiErr)
+		if parent != "" {
+			assert.Contains(t, billed.GetTokenCountMeta().CombineText, "first answer")
+		}
+		adaptor, body, closer, apiErr := PrepareResponsesRequest(c, info, request)
+		require.Nil(t, apiErr)
+		defer closer.Close()
+		response, err := adaptor.DoRequest(c, info, body)
+		require.NoError(t, err)
+		_, apiErr = adaptor.DoResponse(c, response.(*http.Response), info)
+		require.Nil(t, apiErr)
+		var result dto.OpenAIResponsesResponse
+		if stream {
+			for line := range strings.SplitSeq(recorder.Body.String(), "\n") {
+				if !strings.HasPrefix(line, "data: ") || !strings.Contains(line, "response.completed") {
+					continue
+				}
+				var event dto.ResponsesStreamResponse
+				require.NoError(t, common.UnmarshalJsonStr(strings.TrimPrefix(line, "data: "), &event))
+				require.NotNil(t, event.Response)
+				result = *event.Response
+			}
+		} else {
+			require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &result))
+		}
+		require.True(t, result.Store, recorder.Body.String())
+		assert.True(t, strings.HasPrefix(result.ID, "resp_local_"), result.ID)
+		return <-calls, result.ID
+	}
+	first, id := turn("", false)
+	second, next := turn(id, true)
+	assert.NotEmpty(t, first.session)
+	assert.Equal(t, first.session, second.session)
+	assert.NotEqual(t, id, next)
+	require.Len(t, second.body.Messages, 3)
+	for i, text := range []string{"first question", "first answer", "second question"} {
+		assert.Equal(t, text, second.body.Messages[i].StringContent())
 	}
 }

@@ -16,6 +16,7 @@ import (
 	"github.com/QuantumNous/new-api/relay"
 	"github.com/QuantumNous/new-api/relay/helper"
 	"github.com/QuantumNous/new-api/relaykit/types"
+	"github.com/QuantumNous/new-api/service"
 	"github.com/gin-gonic/gin"
 )
 
@@ -40,6 +41,11 @@ var responsesWSRequestEngine = sync.OnceValue(func() *gin.Engine {
 		c.Next()
 	}, middleware.BodyStorageCleanup(), middleware.TokenAuth(), middleware.ModelRequestRateLimit(), func(c *gin.Context) {
 		state := c.Request.Context().Value(responsesWSRequestContextKey{}).(*responsesWSRequestState)
+		// The runner copies the original handshake headers into every authenticated event.
+		if err := service.IdentifyRelaySession(c, true); err != nil {
+			state.apiError = types.NewError(err, types.ErrorCodeInvalidRequest)
+			return
+		}
 		state.apiError = state.handle(c)
 		if state.apiError != nil {
 			status := state.apiError.StatusCode
