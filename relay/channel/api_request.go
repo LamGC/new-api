@@ -173,6 +173,9 @@ func applyHeaderOverridePlaceholders(template string, c *gin.Context, apiKey str
 			return "", false, fmt.Errorf("missing request context for client_header placeholder")
 		}
 		clientHeaderValue := c.Request.Header.Get(name)
+		if service.IsRelaySessionHeader(name) {
+			clientHeaderValue = service.RelaySessionHeaderValue(c.Request.Header, name)
+		}
 		if strings.TrimSpace(clientHeaderValue) == "" {
 			return "", false, nil
 		}
@@ -213,7 +216,7 @@ func processHeaderOverride(info *common.RelayInfo, c *gin.Context) (map[string]s
 
 	managed := false
 	for name, value := range headerOverrideSource {
-		if !isHeaderPassthroughRuleKey(name) && value == managedSessionPlaceholder {
+		if info.RuntimeHeaderSources[name] == "" && !isHeaderPassthroughRuleKey(name) && value == managedSessionPlaceholder {
 			managed = true
 			break
 		}
@@ -297,12 +300,16 @@ func processHeaderOverride(info *common.RelayInfo, c *gin.Context) (map[string]s
 		if !ok {
 			return nil, types.NewError(nil, types.ErrorCodeChannelHeaderOverrideInvalid)
 		}
-		// An affinity pass_headers operation copies raw values into the
-		// runtime map. Client data must never be treated as a template.
-		if hasClientRequest && info.UseRuntimeHeadersOverride && service.IsRelaySessionHeader(key) && str == strings.TrimSpace(c.Request.Header.Get(key)) {
-			if !managed && service.RelaySessionHeaderValue(c.Request.Header, key) != "" {
-				headerOverride[key] = str
+		// Copied client data is opaque, including after a rename. Do not
+		// interpolate it or pass a second session ID alongside a managed ID.
+		if source := info.RuntimeHeaderSources[key]; source != "" {
+			if service.IsRelaySessionHeader(source) && (managed || !hasClientRequest || service.RelaySessionHeaderValue(c.Request.Header, source) == "") {
+				continue
 			}
+			if managed && service.IsRelaySessionHeader(key) {
+				continue
+			}
+			headerOverride[key] = str
 			continue
 		}
 		if str == clientSessionPlaceholder || str == managedSessionPlaceholder {
@@ -325,10 +332,6 @@ func processHeaderOverride(info *common.RelayInfo, c *gin.Context) (map[string]s
 		}
 		if strings.Contains(str, clientSessionPlaceholder) || strings.Contains(str, managedSessionPlaceholder) {
 			return nil, types.NewError(errors.New("session placeholder must be the full header value"), types.ErrorCodeChannelHeaderOverrideInvalid)
-		}
-		// Also suppress implicit pass_headers values from the CLI affinity templates.
-		if managed && service.IsRelaySessionHeader(key) {
-			continue
 		}
 		if info.IsChannelTest && strings.EqualFold(str, "{client_header:User-Agent}") {
 			headerOverride[key] = "new-api/channel-test"

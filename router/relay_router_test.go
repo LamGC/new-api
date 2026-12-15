@@ -2,6 +2,7 @@ package router
 
 import (
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -9,14 +10,77 @@ import (
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	"github.com/QuantumNous/new-api/plugins"
+	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
 )
+
+func TestRelaySessionAcrossAuthenticatedRoutes(t *testing.T) {
+	h := newRelayHarness(t)
+	require.NoError(t, model.DB.AutoMigrate(&model.ResponsesReplayChain{}, &model.ResponsesReplayTurn{}))
+	channel := h.newChannel(constant.ChannelTypeOpenAI, "local-provider-test")
+	channel.SetSetting(dto.ChannelSettings{ResponsesViaChat: true, ResponsesLocalReplay: true, RequireSessionID: true})
+	channel.HeaderOverride = common.GetPointer(`{"x-opencode-session":"{managed_session_id}","User-Agent":"{client_header:User-Agent}"}`)
+	h.install(t, channel)
+
+	post := func(path, body, session string, want int) string {
+		t.Helper()
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, h.gateway.URL+path, strings.NewReader(body))
+		require.NoError(t, err)
+		req.Header.Set("Authorization", "Bearer "+relayTestToken)
+		req.Header.Set("User-Agent", "test-client/1.0")
+		req.Header.Set("Content-Type", "application/json")
+		if session != "" {
+			req.Header.Set("Session_id", session)
+		}
+		resp, err := h.gateway.Client().Do(req)
+		require.NoError(t, err)
+		defer resp.Body.Close()
+		buf, err := io.ReadAll(resp.Body)
+		require.NoError(t, err)
+		h.waitIdle(t)
+		require.Equal(t, want, resp.StatusCode, "%s: %s", path, buf)
+		return string(buf)
+	}
+
+	const session = "client-conversation"
+	post("/v1/chat/completions", relayTestBody, session, http.StatusOK)
+	post("/v1/messages", relayTestBody, session, http.StatusOK)
+	for _, path := range []string{"/v1/models/", "/v1beta/models/"} {
+		post(path+relayTestModel+":generateContent", `{"contents":[{"role":"user","parts":[{"text":"hello"}]}]}`, session, http.StatusOK)
+	}
+	first := post("/v1/responses", `{"model":"`+relayTestModel+`","input":"original"}`, session, http.StatusOK)
+	id := gjson.Get(first, "id").String()
+	require.True(t, strings.HasPrefix(id, "resp_local_"), first)
+	next := `{"model":"` + relayTestModel + `","stream":true,"input":"followup","previous_response_id":"` + id + `"}`
+	post("/v1/responses", next, "wrong-session", http.StatusBadRequest)
+	out := post("/v1/responses", next, "", http.StatusOK)
+	require.Contains(t, out, "response.completed")
+	post("/v1/chat/completions", relayTestBody, "", http.StatusBadRequest)
+
+	requests := h.upstream.captured()
+	require.Len(t, requests, 6)
+	managed := requests[0].Header.Get("X-OpenCode-Session")
+	require.NoError(t, uuid.Validate(managed))
+	for _, r := range requests {
+		assert.Equal(t, "test-client/1.0", r.Header.Get("User-Agent"))
+		assert.Empty(t, r.Header.Get("Session_id"))
+		assert.Equal(t, managed, r.Header.Get("X-OpenCode-Session"))
+	}
+	assert.Contains(t, requests[5].Body, "original")
+	assert.Contains(t, requests[5].Body, "followup")
+	var charges int64
+	require.NoError(t, model.LOG_DB.Model(&model.Log{}).Where("type = ? AND token_id = ?", model.LogTypeConsume, h.tokenID).Count(&charges).Error)
+	assert.EqualValues(t, 6, charges)
+}
 
 func TestListModelsSupportsOpenAIAndGeminiAuthentication(t *testing.T) {
 	setupRelayRouterTestDB(t)

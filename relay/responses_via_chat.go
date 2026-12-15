@@ -1,6 +1,7 @@
 package relay
 
 import (
+	"bytes"
 	"fmt"
 	"io"
 	"math/big"
@@ -74,15 +75,19 @@ func (a *responsesViaChatAdaptor) DoResponse(c *gin.Context, resp *http.Response
 
 // validateResponsesViaChatOverrides keeps replay snapshots and tool aliases tied
 // to the actual upstream conversation, while allowing sampling-only overrides.
-func validateResponsesViaChatOverrides(before, after []byte, replay bool) error {
-	result := gjson.ParseBytes(after)
-	if n := result.Get("n"); n.Exists() && !responsesReplayJSONEqual(n, gjson.Parse("1")) {
+func validateResponsesViaChatOverrides(before, after []byte, replay, stream bool) error {
+	wireStream := gjson.GetBytes(after, "stream")
+	if (wireStream.Exists() && wireStream.Type != gjson.True && wireStream.Type != gjson.False) || wireStream.Bool() != stream {
+		return fmt.Errorf("responses_via_chat does not allow parameter overrides to change stream")
+	}
+	if n := gjson.GetBytes(after, "n"); n.Exists() && !responsesReplayJSONEqual(n, gjson.Parse("1")) {
 		return fmt.Errorf("responses_via_chat requires n to be 1")
 	}
-	if !replay {
+	if !replay || bytes.Equal(before, after) {
 		return nil
 	}
 	original := gjson.ParseBytes(before)
+	result := gjson.ParseBytes(after)
 	for _, field := range []string{"messages", "model", "tools", "tool_choice"} {
 		if !responsesReplayJSONEqual(original.Get(field), result.Get(field)) {
 			return fmt.Errorf("responses_local_replay does not allow parameter overrides to change %s", field)
@@ -95,6 +100,9 @@ func validateResponsesViaChatOverrides(before, after []byte, replay bool) error 
 func responsesReplayJSONEqual(left, right gjson.Result) bool {
 	if left.Exists() != right.Exists() || left.Type != right.Type {
 		return false
+	}
+	if left.Raw == right.Raw {
+		return true
 	}
 	switch left.Type {
 	case gjson.Number:

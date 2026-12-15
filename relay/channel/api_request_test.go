@@ -279,6 +279,7 @@ func TestRelaySessionHeadersAcrossProtocols(t *testing.T) {
 		values                       []string
 	}{
 		{"/v1/messages", `{"metadata":{"user_id":"user_abc_account_xyz_session_exact"}}`, "", "exact", nil},
+		{"/v1/messages", `{"metadata":{"user_id":"user_abc_session_other_account_private"}}`, "", "", nil},
 		{"/v1/messages", `{"metadata":{"user_id":"{\"session_id\":\"inner\"}"}}`, "", "inner", nil},
 		{"/v1/messages", `{"metadata":{"user_id":"private-account"}}`, "", "", nil},
 		{"/v1/responses", `{"conversation":{"id":"conv_1"}}`, "", "conv_1", nil},
@@ -308,6 +309,12 @@ func TestRelaySessionHeadersAcrossProtocols(t *testing.T) {
 		headers, err := processHeaderOverride(info, c)
 		require.NoError(t, err)
 		assert.Equal(t, test.expected, headers["x-provider"], test.body)
+		if test.header != "" && service.IsRelaySessionRequest(c) {
+			info.HeadersOverride = map[string]any{"X-Provider": "{client_header:" + test.header + "}"}
+			headers, err = processHeaderOverride(info, c)
+			require.NoError(t, err)
+			assert.Equal(t, test.expected, headers["x-provider"], test.header)
+		}
 		common.CleanupBodyStorage(c)
 	}
 }
@@ -360,11 +367,67 @@ func TestRelaySessionRuntimeHeadersAndRetry(t *testing.T) {
 	common.SetContextKey(c, constant.ContextKeyChannelId, 11)
 	common.SetContextKey(c, constant.ContextKeyChannelHeaderOverride, map[string]any{"x-second": "{managed_session_id}"})
 	info.InitChannelMeta(c)
+	assert.Empty(t, info.RuntimeHeaderSources)
 	headers, err = processHeaderOverride(info, c)
 	require.NoError(t, err)
 	require.Len(t, headers, 1)
 	require.NoError(t, uuid.Validate(headers["x-second"]))
 	assert.NotEqual(t, first, headers["x-second"])
+}
+
+func TestRelaySessionCopiedValuesRemainLiteral(t *testing.T) {
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Set("id", 1)
+	c.Set("token_id", 2)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{}`))
+	defer common.CleanupBodyStorage(c)
+	headers := map[string]string{
+		"User-Agent": "cli/{api_key}", "X-Original": "{managed_session_id}",
+		"Session_id": "session-1", "X-OpenCode-Session": "{managed_session_id}",
+		"X-List": "{api_key}", "X-Replaced": "client",
+	}
+	for name, value := range headers {
+		c.Request.Header.Set(name, value)
+	}
+	require.NoError(t, service.IdentifyRelaySession(c, false))
+	info := &relaycommon.RelayInfo{
+		RequestHeaders: headers,
+		ChannelMeta: &relaycommon.ChannelMeta{
+			ChannelId: 10, ApiKey: "private",
+			ParamOverride: map[string]any{"operations": []any{
+				map[string]any{"mode": "pass_headers", "value": []any{"User-Agent", "Session_id", "X-Replaced", "X-OpenCode-Session"}, "keep_origin": true},
+				map[string]any{"mode": "copy_header", "from": "X-Original", "to": "X-Copy"},
+				map[string]any{"mode": "move_header", "from": "X-Copy", "to": "X-Moved"},
+				map[string]any{"mode": "copy_header", "from": "Session_id", "to": "X-Renamed"},
+				map[string]any{"mode": "set_header", "path": "X-List", "value": map[string]any{"other": "ignore"}},
+				map[string]any{"mode": "set_header", "path": "X-Replaced", "value": "{api_key}"},
+				map[string]any{"mode": "sync_fields", "from": "json:tag", "to": "header:X-Tag"},
+			}},
+		},
+	}
+	apply := func() map[string]string {
+		_, err := relaycommon.ApplyParamOverrideWithRelayInfo([]byte(`{"tag":"{client_header:Session_id}"}`), info)
+		require.NoError(t, err)
+		result, err := processHeaderOverride(info, c)
+		require.NoError(t, err)
+		return result
+	}
+	got := apply()
+	assert.Equal(t, "cli/{api_key}", got["user-agent"])
+	assert.Equal(t, "{managed_session_id}", got["x-moved"])
+	assert.NotContains(t, got, "x-copy")
+	assert.Equal(t, "session-1", got["session_id"])
+	assert.Equal(t, "session-1", got["x-renamed"])
+	assert.Equal(t, "{api_key}", got["x-list"])
+	assert.Equal(t, "{client_header:Session_id}", got["x-tag"])
+	assert.Equal(t, "private", got["x-replaced"])
+	// A client value identical to a configured template must not override it.
+	info.UseRuntimeHeadersOverride = false
+	info.HeadersOverride = map[string]any{"X-OpenCode-Session": "{managed_session_id}"}
+	got = apply()
+	require.NoError(t, uuid.Validate(got["x-opencode-session"]))
+	assert.NotContains(t, got, "session_id")
+	assert.NotContains(t, got, "x-renamed")
 }
 
 func TestRelaySessionOptInCacheKey(t *testing.T) {

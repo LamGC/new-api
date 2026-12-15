@@ -218,6 +218,7 @@ func TestResponsesViaChatOverrideGuards(t *testing.T) {
 		{"zero choices", `{"n":0}`, true, false},
 		{"string choices", `{"n":"1"}`, false, false},
 		{"multiple without replay", `{"n":2}`, false, false},
+		{"stream change without replay", `{"stream":true}`, false, false},
 		{"model change without replay", `{"model":"other"}`, false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -230,7 +231,7 @@ func TestResponsesViaChatOverrideGuards(t *testing.T) {
 			}
 			after, err := common.Marshal(source)
 			require.NoError(t, err)
-			err = validateResponsesViaChatOverrides(before, after, tc.replay)
+			err = validateResponsesViaChatOverrides(before, after, tc.replay, false)
 			if tc.allowed {
 				require.NoError(t, err)
 			} else {
@@ -238,7 +239,10 @@ func TestResponsesViaChatOverrideGuards(t *testing.T) {
 			}
 		})
 	}
-	require.Error(t, validateResponsesViaChatOverrides(before, []byte(`{"model":"mapped","messages":[],"n":1}`), true))
+	require.Error(t, validateResponsesViaChatOverrides(before, []byte(`{"model":"mapped","messages":[],"n":1}`), true, false))
+	require.Error(t, validateResponsesViaChatOverrides(nil, []byte(`{"stream":false}`), false, true))
+	require.Error(t, validateResponsesViaChatOverrides(nil, []byte(`{}`), false, true))
+	require.NoError(t, validateResponsesViaChatOverrides(nil, []byte(`{"stream":true}`), false, true))
 }
 
 func TestResponsesViaChatRejectsMultipleChoicesBeforeSend(t *testing.T) {
@@ -265,6 +269,9 @@ func TestResponsesLocalReplayParameterOverrides(t *testing.T) {
 		allowed  bool
 	}{
 		{"sampling remains usable", map[string]any{"temperature": 0.25}, true},
+		{"unchanged stream remains usable", map[string]any{"stream": false}, true},
+		{"changed stream rejected", map[string]any{"stream": true}, false},
+		{"invalid stream rejected", map[string]any{"stream": "false"}, false},
 		{"unchanged model remains usable", map[string]any{"model": "model"}, true},
 		{"changed model rejected", map[string]any{"model": "other"}, false},
 		{"changed messages rejected", map[string]any{"messages": []any{map[string]any{"role": "user", "content": "replacement"}}}, false},

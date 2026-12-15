@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
@@ -79,4 +80,33 @@ func TestResponsesReplayBillingIncludesHistoryWithoutChangingFirstChannel(t *tes
 	info.ChannelId++
 	_, err = service.PrepareResponsesReplay(c, info, outbound, true)
 	require.ErrorIs(t, err, model.ErrResponsesReplayNotFound)
+
+	for _, replayOnFirst := range []bool{false, true} {
+		c := newContext()
+		if !replayOnFirst {
+			common.SetContextKey(c, constant.ContextKeyChannelSetting, dto.ChannelSettings{})
+		}
+		request := &dto.OpenAIResponsesRequest{Model: "public-model", Input: json.RawMessage(`"first turn"`)}
+		c.Request = httptest.NewRequest("POST", "/v1/responses", strings.NewReader(`{"input":"first turn"}`))
+		t.Cleanup(func() { common.CleanupBodyStorage(c) })
+		require.NoError(t, service.IdentifyRelaySession(c, false))
+		info := &relaycommon.RelayInfo{UserId: 11, TokenId: 22, OriginModelName: "public-model", RelayFormat: types.RelayFormatOpenAIResponses, RelayMode: relayconstant.RelayModeResponses, Request: request}
+		_, apiErr := prepareResponsesReplayBilling(c, info)
+		require.Nil(t, apiErr)
+		if replayOnFirst {
+			assert.NotEmpty(t, service.RelaySessionID(c, 7, true))
+			assert.Empty(t, service.RelaySessionID(c, 8, true))
+		}
+		common.SetContextKey(c, constant.ContextKeyChannelId, 8)
+		info.InitChannelMeta(c)
+		require.NoError(t, helper.ModelMappedHelper(c, info, request))
+		_, err := service.PrepareResponsesReplay(c, info, request, true)
+		require.NoError(t, err)
+		assert.NotEmpty(t, service.RelaySessionID(c, 8, true))
+		id := service.NewLocalResponseID()
+		require.NoError(t, service.PersistResponsesReplay(c, info, &dto.OpenAIResponsesResponse{ID: id, Status: json.RawMessage(`"completed"`)}))
+		chain, _, err := model.FindResponsesReplay(t.Context(), id, 11, 22, common.GetTimestamp())
+		require.NoError(t, err)
+		assert.Equal(t, 8, chain.ChannelID)
+	}
 }

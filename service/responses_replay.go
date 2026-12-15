@@ -44,13 +44,12 @@ type responsesReplayContext struct {
 	store    bool
 }
 
-// MarkResponsesReplayBilled pins replay-enabled billing preparation to its exact
-// route and original previous ID. A retry cannot newly enable or reroute replay
-// after history token reservation was already calculated.
+// MarkResponsesReplayBilled pins the history used for token reservation. A
+// first turn has no inherited history and may retry on a different channel.
 func MarkResponsesReplayBilled(c *gin.Context, info *relaycommon.RelayInfo, request *dto.OpenAIResponsesRequest, enabled bool) {
-	marker := [2]string{}
+	marker := [2]string{"", request.PreviousResponseID}
 	if enabled {
-		marker = [2]string{responsesReplayScope(info), request.PreviousResponseID}
+		marker[0] = responsesReplayScope(info)
 	}
 	c.Set(responsesReplayBilledKey, marker)
 }
@@ -141,18 +140,22 @@ func PrepareResponsesReplay(c *gin.Context, info *relaycommon.RelayInfo, request
 	}
 	if value, exists := c.Get(responsesReplayBilledKey); exists {
 		marker, ok := value.([2]string)
-		if !ok || marker != [2]string{scope, request.PreviousResponseID} {
+		if !ok || marker[1] != request.PreviousResponseID {
 			return nil, model.ErrResponsesReplayNotFound
 		}
 		value, _ := c.Get(responsesReplayContextKey)
 		cached, _ := value.(*responsesReplayContext)
-		if cached == nil || !replayMatches(&cached.chain, info, group, scope) {
+		if marker[0] == scope && cached != nil && replayMatches(&cached.chain, info, group, scope) {
+			cloned := *request
+			cloned.Input = cached.expanded
+			cloned.PreviousResponseID = ""
+			return &cloned, nil
+		}
+		if request.PreviousResponseID != "" {
 			return nil, model.ErrResponsesReplayNotFound
 		}
-		cloned := *request
-		cloned.Input = cached.expanded
-		cloned.PreviousResponseID = ""
-		return &cloned, nil
+		// Rebuild the first turn with the successful attempt's route and
+		// group. No parent is read or added to the billed input.
 	}
 	c.Set(responsesReplayContextKey, (*responsesReplayContext)(nil))
 	cloned := *request

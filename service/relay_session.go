@@ -121,8 +121,10 @@ func claudeSession(value string) string {
 		if common.UnmarshalJsonStr(value, &identity) == nil {
 			return identity.SessionID
 		}
-	} else if strings.HasPrefix(value, "user_") && strings.Contains(value, "_account_") {
-		_, id, _ := strings.Cut(value, "_session_")
+	} else if strings.HasPrefix(value, "user_") {
+		// Only the suffix after the account may identify the conversation.
+		_, account, _ := strings.Cut(value, "_account_")
+		_, id, _ := strings.Cut(account, "_session_")
 		return id
 	}
 	return ""
@@ -248,6 +250,15 @@ func RelaySessionID(c *gin.Context, channelID int, managed bool) string {
 	}
 	if s.key == "" || channelID <= 0 {
 		return ""
+	}
+	if s.source == "local_chain" {
+		// A temporary first-turn key belongs only to the replay attempt.
+		// A retry to a native upstream must still enforce missing-ID policy.
+		value, _ := c.Get(responsesReplayContextKey)
+		replay, _ := value.(*responsesReplayContext)
+		if replay == nil || replay.chain.ChannelID != channelID {
+			return ""
+		}
 	}
 	hash := common.GenerateHMACWithKey([]byte(common.CryptoSecret), fmt.Sprintf("relay-upstream/v1\x00%d\x00%s", channelID, s.key))
 	var id uuid.UUID

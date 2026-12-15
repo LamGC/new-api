@@ -110,7 +110,7 @@ func PrepareResponsesRequest(c *gin.Context, info *relaycommon.RelayInfo, req *d
 		}
 	}
 	if info.ChannelSetting.ResponsesViaChat {
-		if err := validateResponsesViaChatOverrides(beforeOverrides, jsonData, info.ChannelSetting.ResponsesLocalReplay); err != nil {
+		if err := validateResponsesViaChatOverrides(beforeOverrides, jsonData, info.ChannelSetting.ResponsesLocalReplay, info.IsStream); err != nil {
 			return nil, nil, nil, types.NewErrorWithStatusCode(err, types.ErrorCodeInvalidRequest, http.StatusBadRequest, types.ErrOptionWithSkipRetry())
 		}
 	}

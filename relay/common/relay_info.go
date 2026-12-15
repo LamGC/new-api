@@ -162,8 +162,11 @@ type RelayInfo struct {
 	RetryIndex                            int
 	LastError                             *types.NewAPIError
 	RuntimeHeadersOverride                map[string]any
-	UseRuntimeHeadersOverride             bool
-	ParamOverrideAudit                    []string
+	// RuntimeHeaderSources distinguishes copied client data from configured
+	// templates, even when a header was renamed or copied multiple times.
+	RuntimeHeaderSources      map[string]string
+	UseRuntimeHeadersOverride bool
+	ParamOverrideAudit        []string
 	// RequestPluginSteps is the audit of the request plugin runs, every
 	// stage and attempt in order.
 	RequestPluginSteps []RequestPluginStep
@@ -291,6 +294,7 @@ func (info *RelayInfo) InitChannelMeta(c *gin.Context) {
 	info.RequestPluginHeaders = nil
 	// Header operations (including affinity passthrough) belong to one channel.
 	info.RuntimeHeadersOverride = nil
+	info.RuntimeHeaderSources = nil
 	info.UseRuntimeHeadersOverride = false
 	info.RequestPluginRecord = info.RequestPluginRecord[:min(info.requestPluginIngressRecord, len(info.RequestPluginRecord))]
 	channelType := common.GetContextKeyInt(c, constant.ContextKeyChannelType)

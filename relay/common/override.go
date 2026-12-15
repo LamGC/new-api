@@ -40,6 +40,8 @@ func getParamOverrideRegex(pattern string) (*regexp.Regexp, error) {
 const (
 	paramOverrideContextRequestHeaders = "request_headers"
 	paramOverrideContextHeaderOverride = "header_override"
+	paramOverrideContextHeaderSources  = "__param_override_header_sources"
+	headerSourceBody                   = "@body"
 	paramOverrideContextAuditRecorder  = "__param_override_audit_recorder"
 )
 
@@ -222,6 +224,11 @@ func ApplyParamOverrideWithRelayInfo(jsonData []byte, info *RelayInfo) ([]byte, 
 	}
 
 	overrideCtx := BuildParamOverrideContext(info)
+	sources := make(map[string]string)
+	if info.UseRuntimeHeadersOverride {
+		maps.Copy(sources, info.RuntimeHeaderSources)
+	}
+	overrideCtx[paramOverrideContextHeaderSources] = sources
 	var recorder *paramOverrideAuditRecorder
 	if shouldEnableParamOverrideAudit(paramOverride) {
 		recorder = &paramOverrideAuditRecorder{}
@@ -1059,7 +1066,7 @@ func applyOperations(doc *ojson.Doc, operations []ParamOperation, conditionConte
 				}
 			}
 		case "set_header":
-			err = setHeaderOverrideInContext(context, op.Path, op.Value, op.KeepOrigin)
+			err = setHeaderOverrideInContext(context, op.Path, op.Value, op.KeepOrigin, "")
 			if err == nil {
 				auditRecorder.recordOperation("set_header", op.Path, "", "", op.Value)
 				contextJSON, err = marshalContextJSON(context)
@@ -1236,7 +1243,7 @@ func marshalContextJSON(context map[string]any) (string, error) {
 	return string(ctxBytes), nil
 }
 
-func setHeaderOverrideInContext(context map[string]any, headerName string, value any, keepOrigin bool) error {
+func setHeaderOverrideInContext(context map[string]any, headerName string, value any, keepOrigin bool, source string) error {
 	headerName = normalizeHeaderContextKey(headerName)
 	if headerName == "" {
 		return fmt.Errorf("header name is required")
@@ -1252,16 +1259,28 @@ func setHeaderOverrideInContext(context map[string]any, headerName string, value
 		}
 	}
 
+	// A list mapping can retain tokens from the original client header.
+	switch value.(type) {
+	case map[string]any, map[string]string:
+		if source == "" {
+			source = headerDataSource(context, headerName)
+		}
+	}
 	headerValue, hasValue, err := resolveHeaderOverrideValue(context, headerName, value)
 	if err != nil {
 		return err
 	}
+	sources, _ := context[paramOverrideContextHeaderSources].(map[string]string)
+	delete(sources, headerName)
 	if !hasValue {
 		delete(rawHeaders, headerName)
 		return nil
 	}
 
 	rawHeaders[headerName] = headerValue
+	if sources != nil && source != "" {
+		sources[headerName] = source
+	}
 	return nil
 }
 
@@ -1409,7 +1428,7 @@ func copyHeaderInContext(context map[string]any, fromHeader, toHeader string, ke
 	if !exists {
 		return fmt.Errorf("%w: %s", errSourceHeaderNotFound, fromHeader)
 	}
-	return setHeaderOverrideInContext(context, toHeader, value, keepOrigin)
+	return setHeaderOverrideInContext(context, toHeader, value, keepOrigin, headerDataSource(context, fromHeader))
 }
 
 func moveHeaderInContext(context map[string]any, fromHeader, toHeader string, keepOrigin bool) error {
@@ -1434,6 +1453,8 @@ func deleteHeaderOverrideInContext(context map[string]any, headerName string) er
 	}
 	rawHeaders := ensureMapKeyInContext(context, paramOverrideContextHeaderOverride)
 	delete(rawHeaders, headerName)
+	sources, _ := context[paramOverrideContextHeaderSources].(map[string]string)
+	delete(sources, headerName)
 	return nil
 }
 
@@ -1592,13 +1613,17 @@ func readSyncTargetValue(doc *ojson.Doc, context map[string]any, target syncTarg
 	}
 }
 
-func writeSyncTargetValue(doc *ojson.Doc, context map[string]any, target syncTarget, value any) error {
+func writeSyncTargetValue(doc *ojson.Doc, context map[string]any, from, target syncTarget, value any) error {
 	switch target.kind {
 	case "json":
 		path := processNegativeIndex(doc, target.key)
 		return doc.Set(path, value)
 	case "header":
-		return setHeaderOverrideInContext(context, target.key, value, false)
+		source := headerSourceBody
+		if from.kind == "header" {
+			source = headerDataSource(context, from.key)
+		}
+		return setHeaderOverrideInContext(context, target.key, value, false, source)
 	default:
 		return fmt.Errorf("unsupported sync_fields target kind: %s", target.kind)
 	}
@@ -1625,10 +1650,10 @@ func syncFieldsBetweenTargets(doc *ojson.Doc, context map[string]any, fromSpec s
 
 	// If one side exists and the other side is missing, sync the missing side.
 	if fromExists && !toExists {
-		return writeSyncTargetValue(doc, context, toTarget, fromValue)
+		return writeSyncTargetValue(doc, context, fromTarget, toTarget, fromValue)
 	}
 	if toExists && !fromExists {
-		return writeSyncTargetValue(doc, context, fromTarget, toValue)
+		return writeSyncTargetValue(doc, context, toTarget, fromTarget, toValue)
 	}
 	return nil
 }
@@ -1645,6 +1670,20 @@ func ensureMapKeyInContext(context map[string]any, key string) map[string]any {
 	result := make(map[string]any)
 	context[key] = result
 	return result
+}
+
+// Match getHeaderValueFromContext's precedence. An empty source represents
+// a literal template configured by the channel administrator.
+func headerDataSource(context map[string]any, name string) string {
+	name = normalizeHeaderContextKey(name)
+	if _, ok := ensureMapKeyInContext(context, paramOverrideContextHeaderOverride)[name]; ok {
+		sources, _ := context[paramOverrideContextHeaderSources].(map[string]string)
+		return sources[name]
+	}
+	if _, ok := ensureMapKeyInContext(context, paramOverrideContextRequestHeaders)[name]; ok {
+		return name
+	}
+	return ""
 }
 
 func getHeaderValueFromContext(context map[string]any, headerName string) (string, bool) {
@@ -1701,6 +1740,7 @@ func syncRuntimeHeaderOverrideFromContext(info *RelayInfo, context map[string]an
 		return
 	}
 	info.RuntimeHeadersOverride = sanitizeHeaderOverrideMap(rawMap)
+	info.RuntimeHeaderSources, _ = context[paramOverrideContextHeaderSources].(map[string]string)
 	info.UseRuntimeHeadersOverride = true
 }
 

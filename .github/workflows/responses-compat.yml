@@ -60,7 +60,7 @@ jobs:
       - name: Release log export database contracts
         run: go test -v ./controller -run 'TestLogExportDatabaseMatrix|TestLogExportRules|TestAcquireLogExportLock' -count=1
       - name: Bridge and billing contracts
-        run: go test ./relay ./relay/channel ./relay/channel/openai ./model ./service -run 'RelaySession|ResponsesWSAzureDial|ResponsesViaChat|ResponsesLocalReplayParameter|ResponsesReplayBilling|OaiChatToResponses|ChannelValidateResponses' -count=1
+        run: go test ./router ./relay ./relay/channel ./relay/channel/openai ./model ./service -run 'RelaySession|ResponsesWSAzureDial|ResponsesViaChat|ResponsesLocalReplayParameter|ResponsesReplayBilling|OaiChatToResponses|ChannelValidateResponses' -count=1
       - name: Independent converter build and tests
         working-directory: relaykit
         run: |
